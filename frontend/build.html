@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Build — Skills Market</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav></nav>
+
+<div class="container">
+  <h1>Build</h1>
+  <p class="subtitle">Create projects by chaining agents into pipelines. Each agent in the pipeline processes the output of the previous step.</p>
+
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;align-items:start">
+
+    <!-- LEFT: Project list + creation -->
+    <div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+        <h2 style="margin:0">My Projects</h2>
+        <button class="btn btn-primary btn-sm" onclick="showNewProject()">+ New Project</button>
+      </div>
+
+      <div id="new-project-form" class="card hidden" style="margin-bottom:12px">
+        <div class="form-group">
+          <label>Project Name</label>
+          <input id="np-name" placeholder="e.g. Code Review Pipeline" />
+        </div>
+        <div class="form-group">
+          <label>Description</label>
+          <input id="np-desc" placeholder="What does this pipeline do?" />
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-primary btn-sm" onclick="createProject()">Create</button>
+          <button class="btn btn-secondary btn-sm" onclick="document.getElementById('new-project-form').classList.add('hidden')">Cancel</button>
+        </div>
+      </div>
+
+      <div id="projects-list">
+        <div style="color:var(--muted);font-size:13px">Loading projects...</div>
+      </div>
+    </div>
+
+    <!-- RIGHT: Active project detail + job runner -->
+    <div id="project-detail" class="hidden">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+        <h2 id="pd-name" style="margin:0"></h2>
+        <span style="font-size:12px;color:var(--muted)">Pipeline</span>
+      </div>
+
+      <div id="pipeline-steps" style="margin-bottom:16px"></div>
+
+      <!-- Add agent to pipeline -->
+      <div class="card" style="margin-bottom:16px">
+        <h3 style="margin-bottom:10px">Add Agent to Pipeline</h3>
+        <div class="form-group">
+          <label>Search agents</label>
+          <input id="agent-search" placeholder="Type to search..." oninput="searchAgents()" />
+        </div>
+        <div id="agent-results" style="max-height:200px;overflow-y:auto;margin-top:8px"></div>
+      </div>
+
+      <!-- Run panel -->
+      <div class="card">
+        <h3 style="margin-bottom:12px">Run Pipeline</h3>
+        <div class="form-group">
+          <label>Input prompt</label>
+          <textarea id="run-prompt" rows="4" placeholder="Paste your code, question, or data here..."></textarea>
+        </div>
+        <div id="run-error" class="alert alert-error hidden"></div>
+        <button class="btn btn-primary" id="run-btn" onclick="runPipeline()">Run Pipeline →</button>
+
+        <div id="step-statuses" style="margin-top:12px"></div>
+        <div id="stream-out" class="stream-output hidden" style="margin-top:12px"></div>
+        <div id="job-cost" class="cost-breakdown hidden" style="margin-top:10px"></div>
+      </div>
+    </div>
+
+    <div id="no-selection" style="color:var(--muted);font-size:13px;padding-top:40px;text-align:center">
+      Select or create a project to get started
+    </div>
+
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="/static/api.js"></script>
+<script>
+renderNav('build');
+
+if (!API.isLoggedIn()) {
+  showAuthModal(() => { renderNav('build'); init(); });
+} else {
+  init();
+}
+
+let _activeProject = null;
+let _allAgents = [];
+
+async function init() {
+  await loadProjects();
+  await preloadAgents();
+
+  // Handle "add to project" from marketplace
+  const pending = localStorage.getItem('pending_agent');
+  if (pending && _activeProject) {
+    localStorage.removeItem('pending_agent');
+    const { id, name, floor } = JSON.parse(pending);
+    addAgentToActiveProject(id, name, floor);
+  }
+}
+
+async function preloadAgents() {
+  try {
+    const listings = await API.get('/marketplace?limit=100');
+    _allAgents = listings.map(l => l.agent);
+  } catch (e) {}
+}
+
+function searchAgents() {
+  const q = document.getElementById('agent-search').value.toLowerCase();
+  const filtered = q
+    ? _allAgents.filter(a => a.name.toLowerCase().includes(q) || a.skill_tags.some(t => t.includes(q)))
+    : _allAgents.slice(0, 8);
+
+  document.getElementById('agent-results').innerHTML = filtered.slice(0, 8).map(a => `
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:8px;border-radius:6px;cursor:pointer;transition:background 0.1s"
+         onmouseover="this.style.background='var(--surface2)'" onmouseout="this.style.background=''"
+         onclick="addAgentToActiveProject('${a.id}','${a.name}',${a.floor_price_per_mtoken})">
+      <div>
+        <span style="font-weight:500;font-size:13px">${a.name}</span>
+        <span class="tag type-${a.agent_type}" style="margin-left:6px">${a.agent_type}</span>
+      </div>
+      <span style="font-size:12px;color:var(--accent2)">${formatPrice(a.floor_price_per_mtoken)}</span>
+    </div>
+  `).join('') || '<div style="color:var(--muted);font-size:13px;padding:8px">No agents found</div>';
+}
+
+async function loadProjects() {
+  if (!API.isLoggedIn()) return;
+  const el = document.getElementById('projects-list');
+  try {
+    const projects = await API.get('/projects/mine');
+    if (!projects.length) {
+      el.innerHTML = '<div class="card" style="color:var(--muted);font-size:13px">No projects yet. Create one!</div>';
+      return;
+    }
+    el.innerHTML = projects.map(p => `
+      <div class="card" id="proj-${p.id}" onclick="selectProject(${JSON.stringify(p).replace(/"/g,'&quot;')})"
+           style="cursor:pointer;transition:border-color 0.15s;margin-bottom:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <div>
+            <strong>${p.name}</strong>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">${p.description || ''}</div>
+          </div>
+          <span style="font-size:12px;color:var(--muted)">${p.agents.length} agents</span>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    el.innerHTML = '<div class="alert alert-error">Failed to load projects.</div>';
+  }
+}
+
+function showNewProject() {
+  document.getElementById('new-project-form').classList.toggle('hidden');
+}
+
+async function createProject() {
+  const name = document.getElementById('np-name').value.trim();
+  if (!name) { showToast('Name required', 'error'); return; }
+  try {
+    const p = await API.post('/projects', { name, description: document.getElementById('np-desc').value.trim() });
+    document.getElementById('new-project-form').classList.add('hidden');
+    document.getElementById('np-name').value = '';
+    document.getElementById('np-desc').value = '';
+    showToast('Project created!');
+    await loadProjects();
+    selectProject(p);
+  } catch (e) {
+    showToast('Failed to create project', 'error');
+  }
+}
+
+function selectProject(p) {
+  _activeProject = p;
+  document.querySelectorAll('[id^="proj-"]').forEach(el => el.style.borderColor = '');
+  const el = document.getElementById(`proj-${p.id}`);
+  if (el) el.style.borderColor = 'var(--accent)';
+
+  document.getElementById('project-detail').classList.remove('hidden');
+  document.getElementById('no-selection').classList.add('hidden');
+  document.getElementById('pd-name').textContent = p.name;
+
+  renderPipeline(p.agents);
+  searchAgents();
+}
+
+function renderPipeline(agents) {
+  const el = document.getElementById('pipeline-steps');
+  if (!agents.length) {
+    el.innerHTML = '<div class="card" style="color:var(--muted);text-align:center;font-size:13px">No agents in pipeline yet. Add agents below.</div>';
+    return;
+  }
+
+  const sorted = [...agents].sort((a, b) => a.position - b.position);
+  el.innerHTML = sorted.map((pa, idx) => `
+    ${idx > 0 ? '<div class="pipeline-arrow">↓</div>' : ''}
+    <div class="pipeline-step">
+      <div style="flex:1">
+        <div style="font-weight:600;font-size:13px">${pa.agent?.name || pa.agent_id}</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px">
+          <span class="tag type-${pa.agent?.agent_type}">${pa.agent?.agent_type || ''}</span>
+          <span style="margin-left:8px">bid: ${formatPrice(pa.max_bid_per_mtoken)}</span>
+        </div>
+      </div>
+      <button class="btn btn-sm btn-danger" onclick="removeAgent('${pa.id}')">×</button>
+    </div>
+  `).join('');
+}
+
+async function addAgentToActiveProject(agentId, agentName, floorPrice) {
+  if (!_activeProject) { showToast('Select a project first', 'error'); return; }
+
+  const currentCount = _activeProject.agents.length;
+  const bid = Math.round(floorPrice * 1.5);
+
+  try {
+    await API.post(`/projects/${_activeProject.id}/agents`, {
+      agent_id: agentId,
+      position: currentCount,
+      max_bid_per_mtoken: bid,
+    });
+    showToast(`Added ${agentName} to pipeline`);
+    // Reload project
+    const updated = await API.get(`/projects/${_activeProject.id}`);
+    _activeProject = updated;
+    renderPipeline(updated.agents);
+    document.getElementById('agent-search').value = '';
+    searchAgents();
+  } catch (e) {
+    const detail = e.data?.detail;
+    const msg = typeof detail === 'object' ? JSON.stringify(detail) : (detail || 'Failed to add agent');
+    showToast(msg, 'error');
+  }
+}
+
+async function removeAgent(paId) {
+  if (!_activeProject) return;
+  try {
+    await API.del(`/projects/${_activeProject.id}/agents/${paId}`);
+    const updated = await API.get(`/projects/${_activeProject.id}`);
+    _activeProject = updated;
+    renderPipeline(updated.agents);
+    showToast('Agent removed');
+  } catch (e) {
+    showToast('Failed to remove', 'error');
+  }
+}
+
+async function runPipeline() {
+  if (!_activeProject) return;
+  const prompt = document.getElementById('run-prompt').value.trim();
+  const errEl = document.getElementById('run-error');
+  const btn = document.getElementById('run-btn');
+  const outEl = document.getElementById('stream-out');
+  const costEl = document.getElementById('job-cost');
+
+  errEl.classList.add('hidden');
+  if (!prompt) { errEl.textContent = 'Enter a prompt.'; errEl.classList.remove('hidden'); return; }
+
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Starting...';
+  outEl.textContent = '';
+  outEl.classList.remove('hidden');
+  costEl.classList.add('hidden');
+  document.getElementById('step-statuses').innerHTML = '';
+
+  try {
+    const job = await API.post('/jobs', { input_prompt: prompt, project_id: _activeProject.id });
+    streamJob(job.id);
+  } catch (e) {
+    const detail = e.data?.detail;
+    errEl.textContent = typeof detail === 'object' ? JSON.stringify(detail) : (detail || 'Failed to start job');
+    errEl.classList.remove('hidden');
+    btn.disabled = false;
+    btn.textContent = 'Run Pipeline →';
+  }
+}
+
+function streamJob(jobId) {
+  const outEl = document.getElementById('stream-out');
+  const costEl = document.getElementById('job-cost');
+  const btn = document.getElementById('run-btn');
+  const stepsEl = document.getElementById('step-statuses');
+
+  API.openStream(`/jobs/${jobId}/stream`,
+    (token) => { outEl.textContent += token; outEl.scrollTop = outEl.scrollHeight; },
+    (event, data) => {
+      if (event === 'step_start') {
+        const div = document.createElement('div');
+        div.className = 'step-indicator';
+        div.id = `step-${data.step}`;
+        div.innerHTML = `<div class="step-dot running" id="dot-${data.step}"></div>
+          <span>Step ${data.step + 1}: ${data.agent_name} <span class="tag type-${data.agent_type}">${data.agent_type}</span></span>`;
+        stepsEl.appendChild(div);
+        outEl.textContent = '';
+      }
+      if (event === 'step_done') {
+        const dot = document.getElementById(`dot-${data.step}`);
+        if (dot) dot.className = 'step-dot done';
+      }
+      if (event === 'done') {
+        btn.disabled = false;
+        btn.textContent = 'Run Again →';
+        costEl.innerHTML = `<span>Total: <span class="val">${formatCents(data.total_cost_cents)}</span></span>`;
+        costEl.classList.remove('hidden');
+        showToast('Pipeline complete!');
+      }
+      if (event === 'error') {
+        const errEl = document.getElementById('run-error');
+        errEl.textContent = typeof data === 'string' ? data : JSON.stringify(data);
+        errEl.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Retry →';
+        const dots = document.querySelectorAll('.step-dot.running');
+        dots.forEach(d => d.className = 'step-dot error');
+      }
+    }
+  );
+}
+</script>
+</body>
+</html>

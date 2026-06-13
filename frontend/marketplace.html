@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Marketplace — Skills Market</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav></nav>
+
+<div class="container">
+  <h1>Marketplace</h1>
+  <p class="subtitle">Browse AI agents ranked by market bid price — higher bids signal more trusted, more useful agents.</p>
+
+  <div class="search-bar">
+    <input id="search-tag" placeholder="Filter by tag (e.g. python, sql)" oninput="loadAgents()" />
+    <select id="filter-type" onchange="loadAgents()">
+      <option value="">All types</option>
+      <option value="skill">Skill</option>
+      <option value="knowledge">Knowledge</option>
+      <option value="tool">Tool</option>
+    </select>
+    <select id="sort-by" onchange="loadAgents()">
+      <option value="price_desc">Highest market price</option>
+      <option value="price_asc">Lowest price</option>
+      <option value="volume">Most active (24h)</option>
+      <option value="newest">Newest</option>
+    </select>
+  </div>
+
+  <div id="agents-grid" class="grid">
+    <div class="card" style="grid-column:1/-1;text-align:center;color:var(--muted)">Loading...</div>
+  </div>
+</div>
+
+<!-- Agent Detail Modal -->
+<div id="agent-modal" class="modal-overlay hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2 id="modal-name"></h2>
+      <button class="modal-close" onclick="closeModal()">×</button>
+    </div>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="/static/api.js"></script>
+<script>
+renderNav('marketplace');
+
+async function loadAgents() {
+  const tag = document.getElementById('search-tag').value.trim();
+  const type = document.getElementById('filter-type').value;
+  const sort = document.getElementById('sort-by').value;
+
+  let url = `/marketplace?sort=${sort}&limit=50`;
+  if (tag) url += `&tag=${encodeURIComponent(tag)}`;
+  if (type) url += `&agent_type=${encodeURIComponent(type)}`;
+
+  try {
+    const listings = await API.get(url);
+    renderAgents(listings);
+  } catch (e) {
+    document.getElementById('agents-grid').innerHTML =
+      '<div class="alert alert-error" style="grid-column:1/-1">Failed to load agents.</div>';
+  }
+}
+
+function renderAgents(listings) {
+  const grid = document.getElementById('agents-grid');
+  if (!listings.length) {
+    grid.innerHTML = '<div class="card" style="grid-column:1/-1;text-align:center;color:var(--muted)">No agents found. Be the first to contribute!</div>';
+    return;
+  }
+
+  grid.innerHTML = listings.map(({ agent, avg_market_price, job_count_24h }) => `
+    <div class="agent-card" onclick="openAgentModal('${agent.id}')">
+      <div class="agent-card-header">
+        <div>
+          <div class="agent-card-name">${agent.name}</div>
+          <div style="margin-top:3px">
+            <span class="tag type-${agent.agent_type}">${agent.agent_type}</span>
+            ${agent.has_knowledge_base ? '<span class="tag" style="margin-left:4px;color:#ffb870;border-color:#ff9d4040">📚 RAG</span>' : ''}
+          </div>
+        </div>
+        <div style="text-align:right">
+          <div class="price-tag">${formatPrice(agent.floor_price_per_mtoken)}</div>
+          <div class="market-price">${avg_market_price ? 'market: ' + formatPrice(Math.round(avg_market_price)) : 'no trades yet'}</div>
+        </div>
+      </div>
+      <div class="agent-card-desc">${agent.description || ''}</div>
+      <div class="agent-card-tags">
+        ${agent.skill_tags.map(t => `<span class="tag">${t}</span>`).join('')}
+      </div>
+      <div class="agent-card-footer">
+        <span style="font-size:11px;color:var(--muted)">${job_count_24h} jobs today · by ${agent.contributor_name || 'contributor'}</span>
+        <button class="btn btn-sm btn-primary" onclick="event.stopPropagation();openRunModal('${agent.id}','${agent.name}',${agent.floor_price_per_mtoken})">
+          Run →
+        </button>
+      </div>
+    </div>
+  `).join('');
+}
+
+let _currentAgent = null;
+
+async function openAgentModal(agentId) {
+  try {
+    const listing = await API.get(`/marketplace/${agentId}`);
+    const { agent, avg_market_price, job_count_24h } = listing;
+    _currentAgent = agent;
+
+    document.getElementById('modal-name').textContent = agent.name;
+    document.getElementById('modal-body').innerHTML = `
+      <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
+        <span class="tag type-${agent.agent_type}">${agent.agent_type}</span>
+        ${agent.skill_tags.map(t => `<span class="tag">${t}</span>`).join('')}
+        ${agent.has_knowledge_base ? '<span class="tag" style="color:#ffb870;border-color:#ff9d4040">📚 RAG-backed</span>' : ''}
+      </div>
+      <p style="color:var(--muted);margin-bottom:20px">${agent.description || ''}</p>
+      <div class="stat-grid" style="margin-bottom:20px">
+        <div class="stat-card">
+          <div class="stat-value">${formatPrice(agent.floor_price_per_mtoken)}</div>
+          <div class="stat-label">Floor price</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value">${avg_market_price ? formatPrice(Math.round(avg_market_price)) : '—'}</div>
+          <div class="stat-label">Market price (24h avg)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value">${job_count_24h}</div>
+          <div class="stat-label">Jobs today</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:10px">
+        <button class="btn btn-primary" onclick="openRunModal('${agent.id}','${agent.name}',${agent.floor_price_per_mtoken});closeModal()">
+          Run this agent
+        </button>
+        <button class="btn btn-secondary" onclick="addToProject('${agent.id}','${agent.name}',${agent.floor_price_per_mtoken})">
+          Add to Project
+        </button>
+      </div>
+    `;
+    document.getElementById('agent-modal').classList.remove('hidden');
+  } catch (e) {
+    showToast('Failed to load agent details', 'error');
+  }
+}
+
+function closeModal() {
+  document.getElementById('agent-modal').classList.add('hidden');
+}
+
+function openRunModal(agentId, agentName, floorPrice) {
+  if (!API.isLoggedIn()) { showAuthModal(() => openRunModal(agentId, agentName, floorPrice)); return; }
+
+  const existing = document.getElementById('run-modal');
+  if (existing) existing.remove();
+
+  const modal = document.createElement('div');
+  modal.id = 'run-modal';
+  modal.className = 'modal-overlay';
+  modal.innerHTML = `
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Run: ${agentName}</h3>
+        <button class="modal-close" onclick="document.getElementById('run-modal').remove()">×</button>
+      </div>
+      <div class="form-group">
+        <label>Your prompt / input</label>
+        <textarea id="run-prompt" rows="5" placeholder="Paste your code, question, or task..."></textarea>
+      </div>
+      <div class="form-group">
+        <label>Max bid per million tokens (floor: ${formatPrice(floorPrice)})</label>
+        <input id="run-bid" type="number" value="${Math.round(floorPrice * 1.5)}" min="${floorPrice}" step="100" />
+      </div>
+      <div id="run-error" class="alert alert-error hidden"></div>
+      <div id="run-output" class="stream-output hidden"></div>
+      <div id="run-steps" style="margin-top:8px"></div>
+      <div id="run-cost" class="cost-breakdown hidden"></div>
+      <div style="display:flex;gap:10px;margin-top:16px">
+        <button class="btn btn-primary" id="run-btn" onclick="runAdHoc('${agentId}')">
+          Run →
+        </button>
+        <button class="btn btn-secondary" onclick="document.getElementById('run-modal').remove()">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+}
+
+async function runAdHoc(agentId) {
+  const prompt = document.getElementById('run-prompt').value.trim();
+  const bid = parseInt(document.getElementById('run-bid').value);
+  const errEl = document.getElementById('run-error');
+  const btn = document.getElementById('run-btn');
+
+  errEl.classList.add('hidden');
+  if (!prompt) { errEl.textContent = 'Please enter a prompt.'; errEl.classList.remove('hidden'); return; }
+
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Starting...';
+
+  try {
+    const job = await API.post('/jobs', { input_prompt: prompt, agent_id: agentId, max_bid_per_mtoken: bid });
+    streamJob(job.id);
+  } catch (err) {
+    const detail = err.data?.detail;
+    errEl.textContent = typeof detail === 'object'
+      ? (detail.error === 'bid_below_floor' ? `Bid too low. Floor is ${formatPrice(detail.floor_price_per_mtoken)}` : JSON.stringify(detail))
+      : (detail || 'Job failed to start');
+    errEl.classList.remove('hidden');
+    btn.disabled = false;
+    btn.textContent = 'Run →';
+  }
+}
+
+function streamJob(jobId) {
+  const outputEl = document.getElementById('run-output');
+  const stepsEl = document.getElementById('run-steps');
+  const costEl = document.getElementById('run-cost');
+  const btn = document.getElementById('run-btn');
+
+  outputEl.textContent = '';
+  outputEl.classList.remove('hidden');
+  stepsEl.innerHTML = '';
+
+  API.openStream(`/jobs/${jobId}/stream`,
+    (token) => { outputEl.textContent += token; outputEl.scrollTop = outputEl.scrollHeight; },
+    (event, data) => {
+      if (event === 'step_start') {
+        const dot = document.createElement('div');
+        dot.className = 'step-indicator';
+        dot.id = `step-${data.step}`;
+        dot.innerHTML = `<div class="step-dot running" id="dot-${data.step}"></div>
+          <span>${data.agent_name} <span class="tag type-${data.agent_type}">${data.agent_type}</span></span>`;
+        stepsEl.appendChild(dot);
+        outputEl.textContent = '';
+      }
+      if (event === 'step_done') {
+        const dot = document.getElementById(`dot-${data.step}`);
+        if (dot) dot.className = 'step-dot done';
+      }
+      if (event === 'done') {
+        btn.disabled = false;
+        btn.textContent = 'Run again →';
+        costEl.innerHTML = `
+          <span>Total cost: <span class="val">${formatCents(data.total_cost_cents)}</span></span>
+          <span>Tokens used: <span class="val">${data.total_cost_cents != null ? '~' + Math.round(data.total_cost_cents * 10) : '—'}</span></span>
+        `;
+        costEl.classList.remove('hidden');
+        showToast('Job completed!');
+      }
+      if (event === 'error') {
+        const errEl = document.getElementById('run-error');
+        errEl.textContent = typeof data === 'string' ? data : JSON.stringify(data);
+        errEl.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Retry →';
+      }
+    }
+  );
+}
+
+function addToProject(agentId, agentName, floorPrice) {
+  if (!API.isLoggedIn()) { showAuthModal(); return; }
+  localStorage.setItem('pending_agent', JSON.stringify({ id: agentId, name: agentName, floor: floorPrice }));
+  window.location.href = '/build.html';
+}
+
+loadAgents();
+</script>
+</body>
+</html>

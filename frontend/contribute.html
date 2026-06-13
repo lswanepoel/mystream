@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Contribute — Skills Market</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav></nav>
+
+<div class="container">
+  <h1>Contribute</h1>
+  <p class="subtitle">Publish agents that others can use. Earn the spread between their bid and your floor price.</p>
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('publish')">Publish Agent</button>
+    <button class="tab-btn" onclick="switchTab('manage')">My Agents</button>
+    <button class="tab-btn" onclick="switchTab('earnings')">Earnings</button>
+  </div>
+
+  <!-- Publish Tab -->
+  <div id="tab-publish" class="tab-content active">
+    <div class="card" style="max-width:600px">
+      <h2>New Agent</h2>
+      <div id="pub-error" class="alert alert-error hidden"></div>
+      <div id="pub-success" class="alert alert-success hidden"></div>
+
+      <div class="form-group">
+        <label>Agent Name *</label>
+        <input id="pub-name" placeholder="e.g. Python FastAPI Reviewer" />
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <textarea id="pub-desc" rows="2" placeholder="What does this agent do? What makes it special?"></textarea>
+      </div>
+      <div class="row">
+        <div class="form-group">
+          <label>Type *</label>
+          <select id="pub-type" onchange="toggleToolDefs()">
+            <option value="skill">Skill — prompt expertise</option>
+            <option value="knowledge">Knowledge — RAG-backed domain expertise</option>
+            <option value="tool">Tool — wraps an external API</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Floor Price ($/M tokens) *</label>
+          <input id="pub-price" type="number" value="3.00" step="0.50" min="0.50" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Skill Tags (comma separated)</label>
+        <input id="pub-tags" placeholder="python, fastapi, code-review" />
+      </div>
+      <div class="form-group">
+        <label>System Prompt *</label>
+        <textarea id="pub-system" rows="8" placeholder="You are an expert...&#10;&#10;When given code, check for:&#10;1. Security issues&#10;2. Performance problems&#10;..."></textarea>
+      </div>
+      <div id="tool-defs-section" class="form-group hidden">
+        <label>Tool Definitions (JSON array) — for Tool agents</label>
+        <textarea id="pub-tools" rows="8" placeholder='[{"name": "my_tool", "description": "...", "input_schema": {"type": "object", "properties": {"param": {"type": "string"}}, "required": ["param"]}}]'></textarea>
+      </div>
+
+      <button class="btn btn-primary" onclick="publishAgent()">Publish Agent</button>
+    </div>
+  </div>
+
+  <!-- Manage Tab -->
+  <div id="tab-manage" class="tab-content">
+    <div id="manage-list"></div>
+  </div>
+
+  <!-- Earnings Tab -->
+  <div id="tab-earnings" class="tab-content">
+    <div id="earnings-content">
+      <div class="stat-grid" id="earnings-stats"></div>
+      <div id="agents-table"></div>
+    </div>
+  </div>
+</div>
+
+<!-- KB Upload Modal -->
+<div id="kb-modal" class="modal-overlay hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Knowledge Base — <span id="kb-agent-name"></span></h3>
+      <button class="modal-close" onclick="document.getElementById('kb-modal').classList.add('hidden')">×</button>
+    </div>
+    <p style="color:var(--muted);margin-bottom:16px;font-size:13px">
+      Upload documents (.md, .txt, .py, .pdf) that this agent will retrieve context from at query time.
+    </p>
+    <div id="kb-files"></div>
+    <div class="form-group" style="margin-top:16px">
+      <label>Upload file</label>
+      <input type="file" id="kb-file-input" accept=".md,.txt,.py,.pdf,.json" style="background:none;border:none;padding:0;color:var(--text)" />
+    </div>
+    <button class="btn btn-primary" onclick="uploadKBFile()">Upload</button>
+    <div id="kb-upload-status" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="/static/api.js"></script>
+<script>
+renderNav('contribute');
+
+if (!API.isLoggedIn()) {
+  showAuthModal(() => { renderNav('contribute'); loadMyAgents(); loadEarnings(); });
+}
+
+function switchTab(name) {
+  document.querySelectorAll('.tab-btn').forEach((b, i) => {
+    b.classList.toggle('active', ['publish','manage','earnings'][i] === name);
+  });
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.getElementById(`tab-${name}`).classList.add('active');
+
+  if (name === 'manage') loadMyAgents();
+  if (name === 'earnings') loadEarnings();
+}
+
+function toggleToolDefs() {
+  const isToolType = document.getElementById('pub-type').value === 'tool';
+  document.getElementById('tool-defs-section').classList.toggle('hidden', !isToolType);
+}
+
+async function publishAgent() {
+  const errEl = document.getElementById('pub-error');
+  const sucEl = document.getElementById('pub-success');
+  errEl.classList.add('hidden');
+  sucEl.classList.add('hidden');
+
+  if (!API.isLoggedIn()) { showAuthModal(); return; }
+
+  const name = document.getElementById('pub-name').value.trim();
+  const system = document.getElementById('pub-system').value.trim();
+  if (!name || !system) {
+    errEl.textContent = 'Name and system prompt are required.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+
+  const pricePerMillion = parseFloat(document.getElementById('pub-price').value) || 3;
+  const floorPerMtoken = Math.round(pricePerMillion * 1000);
+  const tagsRaw = document.getElementById('pub-tags').value;
+  const tags = tagsRaw.split(',').map(t => t.trim()).filter(Boolean);
+  const agentType = document.getElementById('pub-type').value;
+
+  let toolDefs = null;
+  if (agentType === 'tool') {
+    const toolsRaw = document.getElementById('pub-tools').value.trim();
+    if (toolsRaw) {
+      try { toolDefs = JSON.parse(toolsRaw); } catch {
+        errEl.textContent = 'Invalid JSON in tool definitions.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+    }
+  }
+
+  try {
+    const agent = await API.post('/agents', {
+      name,
+      description: document.getElementById('pub-desc').value.trim(),
+      agent_type: agentType,
+      skill_tags: tags,
+      system_prompt: system,
+      floor_price_per_mtoken: floorPerMtoken,
+      tool_definitions: toolDefs,
+    });
+    sucEl.textContent = `Agent "${agent.name}" published! ID: ${agent.id}`;
+    sucEl.classList.remove('hidden');
+    document.getElementById('pub-name').value = '';
+    document.getElementById('pub-system').value = '';
+    showToast('Agent published!');
+  } catch (e) {
+    errEl.textContent = e.data?.detail || 'Failed to publish agent.';
+    errEl.classList.remove('hidden');
+  }
+}
+
+async function loadMyAgents() {
+  if (!API.isLoggedIn()) return;
+  const el = document.getElementById('manage-list');
+  el.innerHTML = '<div style="color:var(--muted)">Loading...</div>';
+
+  try {
+    const agents = await API.get('/agents/mine');
+    if (!agents.length) {
+      el.innerHTML = '<div class="card" style="color:var(--muted)">No agents yet. Publish your first one!</div>';
+      return;
+    }
+    el.innerHTML = agents.map(a => `
+      <div class="card">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+          <div>
+            <strong>${a.name}</strong>
+            <span class="tag type-${a.agent_type}" style="margin-left:8px">${a.agent_type}</span>
+            ${a.has_knowledge_base ? '<span class="tag" style="margin-left:4px;color:#ffb870;border-color:#ff9d4040">📚 RAG</span>' : ''}
+            ${!a.is_active ? '<span class="badge badge-muted" style="margin-left:8px">Inactive</span>' : ''}
+            <div style="color:var(--muted);font-size:12px;margin-top:4px">${a.description || ''}</div>
+            <div style="margin-top:6px">
+              ${a.skill_tags.map(t => `<span class="tag">${t}</span>`).join(' ')}
+            </div>
+          </div>
+          <div style="text-align:right;flex-shrink:0">
+            <div class="price-tag">${formatPrice(a.floor_price_per_mtoken)}</div>
+            <div style="margin-top:8px;display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap">
+              <button class="btn btn-sm btn-secondary" onclick="openKBModal('${a.id}','${a.name}')">📚 Knowledge Base</button>
+              <button class="btn btn-sm btn-secondary" onclick="toggleAgent('${a.id}',${a.is_active})">${a.is_active ? 'Deactivate' : 'Activate'}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    el.innerHTML = '<div class="alert alert-error">Failed to load agents.</div>';
+  }
+}
+
+async function toggleAgent(agentId, currentlyActive) {
+  try {
+    await API.put(`/agents/${agentId}`, { is_active: !currentlyActive });
+    showToast(currentlyActive ? 'Agent deactivated' : 'Agent activated');
+    loadMyAgents();
+  } catch (e) {
+    showToast('Failed to update agent', 'error');
+  }
+}
+
+let _kbAgentId = null;
+
+async function openKBModal(agentId, agentName) {
+  _kbAgentId = agentId;
+  document.getElementById('kb-agent-name').textContent = agentName;
+  document.getElementById('kb-modal').classList.remove('hidden');
+  await loadKBFiles(agentId);
+}
+
+async function loadKBFiles(agentId) {
+  const el = document.getElementById('kb-files');
+  try {
+    const files = await API.get(`/agents/${agentId}/knowledge-base`);
+    if (!files.length) {
+      el.innerHTML = '<div style="color:var(--muted);font-size:13px;margin-bottom:12px">No files uploaded yet.</div>';
+      return;
+    }
+    el.innerHTML = `<table>
+      <thead><tr><th>File</th><th>Chunks</th><th>Status</th><th></th></tr></thead>
+      <tbody>${files.map(f => `
+        <tr>
+          <td>${f.filename}</td>
+          <td>${f.chunk_count}</td>
+          <td><span class="badge ${f.status === 'ready' ? 'badge-success' : f.status === 'failed' ? 'badge-danger' : 'badge-warn'}">${f.status}</span></td>
+          <td><button class="btn btn-sm btn-danger" onclick="deleteKBFile('${agentId}','${f.id}')">Delete</button></td>
+        </tr>`).join('')}
+      </tbody>
+    </table>`;
+  } catch (e) {
+    el.innerHTML = '<div class="alert alert-error">Failed to load files.</div>';
+  }
+}
+
+async function uploadKBFile() {
+  const input = document.getElementById('kb-file-input');
+  const statusEl = document.getElementById('kb-upload-status');
+  if (!input.files.length) { statusEl.textContent = 'Select a file first.'; return; }
+
+  statusEl.textContent = 'Uploading and processing...';
+  try {
+    const result = await API.uploadFile(`/agents/${_kbAgentId}/knowledge-base`, input.files[0]);
+    statusEl.textContent = `Done! ${result.chunk_count} chunks indexed.`;
+    input.value = '';
+    showToast('File uploaded!');
+    await loadKBFiles(_kbAgentId);
+  } catch (e) {
+    statusEl.textContent = 'Upload failed: ' + (e.data?.detail || 'unknown error');
+  }
+}
+
+async function deleteKBFile(agentId, fileId) {
+  if (!confirm('Delete this file and its chunks?')) return;
+  try {
+    await API.del(`/agents/${agentId}/knowledge-base/${fileId}`);
+    showToast('File deleted');
+    loadKBFiles(agentId);
+  } catch (e) {
+    showToast('Delete failed', 'error');
+  }
+}
+
+async function loadEarnings() {
+  if (!API.isLoggedIn()) return;
+  try {
+    const data = await API.get('/dashboard/earnings');
+    document.getElementById('earnings-stats').innerHTML = `
+      <div class="stat-card">
+        <div class="stat-value">${data.total_earned_display || '$0.00'}</div>
+        <div class="stat-label">Total earned</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">${data.jobs_run}</div>
+        <div class="stat-label">Jobs run</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">${data.agents.length}</div>
+        <div class="stat-label">Agents published</div>
+      </div>
+    `;
+
+    if (data.agents.length) {
+      document.getElementById('agents-table').innerHTML = `
+        <h2 style="margin-top:24px">Per-Agent Stats</h2>
+        <table>
+          <thead><tr><th>Agent</th><th>Type</th><th>Jobs</th><th>Earned</th><th>Avg Bid</th></tr></thead>
+          <tbody>${data.agents.map(a => `
+            <tr>
+              <td>${a.name}</td>
+              <td><span class="tag type-${a.agent_type}">${a.agent_type}</span></td>
+              <td>${a.jobs_run}</td>
+              <td style="color:var(--accent2)">$${(a.total_earned_cents/100).toFixed(4)}</td>
+              <td>${a.avg_bid_per_mtoken ? formatPrice(Math.round(a.avg_bid_per_mtoken)) : '—'}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+  } catch (e) {
+    document.getElementById('earnings-content').innerHTML = '<div class="alert alert-error">Failed to load earnings.</div>';
+  }
+}
+</script>
+</body>
+</html>
